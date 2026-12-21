@@ -130,7 +130,7 @@ func (s *electrumTestsuite) SetupTest() {
 	mkServer := func(name string, port int) *Server[*electrum.Client] {
 		return &Server[*electrum.Client]{
 			Name: name,
-			Connect: func() (*electrum.Client, error) {
+			Connect: func(context.Context) (*electrum.Client, error) {
 				c, err := electrum.Connect(&electrum.Options{
 					Dial: func() (net.Conn, error) {
 						return net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", port), time.Second)

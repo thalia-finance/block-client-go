@@ -15,6 +15,7 @@
 package failover
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -87,7 +88,7 @@ func (s *testSuite) SetupTest() {
 	mkServer := func(serverName string) *Server[*client] {
 		return &Server[*client]{
 			Name: serverName,
-			Connect: func() (*client, error) {
+			Connect: func(context.Context) (*client, error) {
 				if s.connectFail.Load() {
 					return nil, fmt.Errorf("%s fails", serverName)
 				}
@@ -827,4 +828,111 @@ func TestNoServers(t *testing.T) {
 			return 42, nil
 		})
 	require.ErrorIs(t, err, ErrClosed)
+}
+
+// TestPauseWakesRetryWait checks that Pause ends a call waiting out the retry
+// timeout while every server is down, instead of after the timeout.
+func TestPauseWakesRetryWait(t *testing.T) {
+	var failover *Failover[*client]
+	failover = New(&Options[*client]{
+		Servers: []*Server[*client]{{
+			Name: "down",
+			Connect: func(context.Context) (*client, error) {
+				return nil, errors.New("connection refused")
+			},
+		}},
+		StartIndex:   func() int { return 0 },
+		RetryTimeout: time.Hour,
+		OnRetry: func(error) {
+			failover.Pause()
+		},
+	})
+
+	result := make(chan error, 1)
+	go func() {
+		_, err := Call(failover,
+			func(client *client) (int, error) {
+				return 42, nil
+			})
+		result <- err
+	}()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, ErrPaused)
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "Pause did not end the retry wait")
+	}
+}
+
+// TestPauseCancelsConnect checks that Pause ends a connection attempt in
+// progress, as to a server that accepts TCP but never answers, instead of
+// waiting for it.
+func TestPauseCancelsConnect(t *testing.T) {
+	connecting := make(chan struct{}, 1)
+	failover := New(&Options[*client]{
+		Servers: []*Server[*client]{{
+			Name: "silent",
+			Connect: func(ctx context.Context) (*client, error) {
+				select {
+				case connecting <- struct{}{}:
+				default:
+				}
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		}},
+		StartIndex:   func() int { return 0 },
+		RetryTimeout: time.Hour,
+	})
+
+	result := make(chan error, 1)
+	go func() {
+		_, err := Call(failover,
+			func(client *client) (int, error) {
+				return 42, nil
+			})
+		result <- err
+	}()
+	select {
+	case <-connecting:
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "did not start connecting")
+	}
+
+	go failover.Pause()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, ErrPaused)
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "Pause did not end the connection attempt")
+	}
+}
+
+// TestResumeConnectsAfterPause checks that after Pause and Resume the next
+// connection attempt gets a context Pause did not cancel, so the failover
+// connects again.
+func TestResumeConnectsAfterPause(t *testing.T) {
+	failover := New(&Options[*client]{
+		Servers: []*Server[*client]{{
+			Name: "up",
+			Connect: func(ctx context.Context) (*client, error) {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				return &client{serverName: "up", close: func() {}}, nil
+			},
+		}},
+		StartIndex:   func() int { return 0 },
+		RetryTimeout: time.Hour,
+	})
+
+	failover.Pause()
+	failover.Resume()
+
+	result, err := Call(failover,
+		func(client *client) (string, error) {
+			return client.serverName, nil
+		})
+	require.NoError(t, err)
+	require.Equal(t, "up", result)
 }
