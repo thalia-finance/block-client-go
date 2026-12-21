@@ -15,6 +15,7 @@
 package failover
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -88,7 +89,7 @@ func (s *testSuite) SetupTest() {
 	mkServer := func(serverName string) *Server[*client] {
 		return &Server[*client]{
 			Name: serverName,
-			Connect: func() (*client, error) {
+			Connect: func(context.Context) (*client, error) {
 				if s.connectFail.Load() {
 					return nil, fmt.Errorf("%s fails", serverName)
 				}
@@ -170,7 +171,7 @@ func TestStableConnectionRestartsRound(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var servers []*Server[*client]
 		for _, name := range []string{"a", "b", "c"} {
-			servers = append(servers, &Server[*client]{Name: name, Connect: func() (*client, error) {
+			servers = append(servers, &Server[*client]{Name: name, Connect: func(context.Context) (*client, error) {
 				return &client{serverName: name, close: func() {}}, nil
 			}})
 		}
@@ -204,8 +205,8 @@ func TestRetryBackoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := New(&Options[*client]{
 			Servers: []*Server[*client]{
-				{Connect: func() (*client, error) { return nil, errors.New("offline") }},
-				{Connect: func() (*client, error) { return &client{close: func() {}}, nil }},
+				{Connect: func(context.Context) (*client, error) { return nil, errors.New("offline") }},
+				{Connect: func(context.Context) (*client, error) { return &client{close: func() {}}, nil }},
 			},
 			StartIndex:   func() int { return 0 },
 			RetryTimeout: 30 * time.Second,
@@ -233,7 +234,7 @@ func TestInterruptRetryBackoff(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		attempts := 0
 		f := New(&Options[*client]{
-			Servers: []*Server[*client]{{Connect: func() (*client, error) {
+			Servers: []*Server[*client]{{Connect: func(context.Context) (*client, error) {
 				attempts++
 				return nil, errors.New("offline")
 			}}},
@@ -963,4 +964,168 @@ func TestNoServers(t *testing.T) {
 			return 42, nil
 		})
 	require.ErrorIs(t, err, ErrClosed)
+}
+
+// TestPauseWakesRetryWait checks that Pause ends a call waiting out the retry
+// timeout while every server is down, instead of after the timeout.
+func TestPauseWakesRetryWait(t *testing.T) {
+	var failover *Failover[*client]
+	failover = New(&Options[*client]{
+		Servers: []*Server[*client]{{
+			Name: "down",
+			Connect: func(context.Context) (*client, error) {
+				return nil, errors.New("connection refused")
+			},
+		}},
+		StartIndex:   func() int { return 0 },
+		RetryTimeout: time.Hour,
+		OnRetry: func(error) {
+			failover.Pause()
+		},
+	})
+
+	result := make(chan error, 1)
+	go func() {
+		_, err := Call(failover,
+			func(client *client) (int, error) {
+				return 42, nil
+			})
+		result <- err
+	}()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, ErrPaused)
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "Pause did not end the retry wait")
+	}
+}
+
+// TestPauseCancelsConnect checks that Pause ends a connection attempt in
+// progress, as to a server that accepts TCP but never answers, instead of
+// waiting for it.
+func TestPauseCancelsConnect(t *testing.T) {
+	connecting := make(chan struct{}, 1)
+	failover := New(&Options[*client]{
+		Servers: []*Server[*client]{{
+			Name: "silent",
+			Connect: func(ctx context.Context) (*client, error) {
+				select {
+				case connecting <- struct{}{}:
+				default:
+				}
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		}},
+		StartIndex:   func() int { return 0 },
+		RetryTimeout: time.Hour,
+	})
+
+	result := make(chan error, 1)
+	go func() {
+		_, err := Call(failover,
+			func(client *client) (int, error) {
+				return 42, nil
+			})
+		result <- err
+	}()
+	select {
+	case <-connecting:
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "did not start connecting")
+	}
+
+	go failover.Pause()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, ErrPaused)
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "Pause did not end the connection attempt")
+	}
+}
+
+// TestResumeConnectsAfterPause checks that after Pause and Resume the next
+// connection attempt gets a context Pause did not cancel, so the failover
+// connects again.
+func TestResumeConnectsAfterPause(t *testing.T) {
+	failover := New(&Options[*client]{
+		Servers: []*Server[*client]{{
+			Name: "up",
+			Connect: func(ctx context.Context) (*client, error) {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				return &client{serverName: "up", close: func() {}}, nil
+			},
+		}},
+		StartIndex:   func() int { return 0 },
+		RetryTimeout: time.Hour,
+	})
+
+	failover.Pause()
+	failover.Resume()
+
+	result, err := Call(failover,
+		func(client *client) (string, error) {
+			return client.serverName, nil
+		})
+	require.NoError(t, err)
+	require.Equal(t, "up", result)
+}
+
+// Resume starts over at the starting server without waiting, even if the
+// client failed over to another server and was backing off before the pause.
+func TestResumeStartsAtStartServer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var attempts []string
+		down := true
+		var servers []*Server[*client]
+		for _, name := range []string{"a", "b", "c"} {
+			servers = append(servers, &Server[*client]{Name: name, Connect: func(context.Context) (*client, error) {
+				attempts = append(attempts, name)
+				if down {
+					return nil, errors.New("offline")
+				}
+				return &client{serverName: name, close: func() {}}, nil
+			}})
+		}
+		f := New(&Options[*client]{
+			Servers:      servers,
+			StartIndex:   func() int { return 1 },
+			RetryTimeout: 30 * time.Second,
+		})
+		defer f.Close()
+
+		// All servers are down, pause during the wait of the second round.
+		done := make(chan error, 1)
+		go func() {
+			_, _, err := f.client()
+			done <- err
+		}()
+		time.Sleep(time.Second)
+		f.Pause()
+		require.ErrorIs(t, <-done, ErrPaused)
+		require.Equal(t, []string{"b", "c", "a"}, attempts)
+
+		// Fail over from the starting server, then pause and resume.
+		resume := func() {
+			t.Helper()
+			attempts = nil
+			start := time.Now()
+			f.Resume()
+			synctest.Wait()
+			require.Equal(t, []string{"b"}, attempts)
+			require.Zero(t, time.Since(start))
+		}
+		down = false
+		resume()
+		c, _, err := f.client()
+		require.NoError(t, err)
+		c.onError(errors.New("disconnected"))
+		c, _, err = f.client()
+		require.NoError(t, err)
+		require.Equal(t, "c", c.serverName)
+		f.Pause()
+		resume()
+	})
 }
